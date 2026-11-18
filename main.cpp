@@ -1159,12 +1159,11 @@ std::string clipTime(int seconds) {
     return time;
 }
 
-SDL_Rect recordingButton(const SDL_Rect &bounds, ClipState state, double pixelScale) {
-    const int width = static_cast<int>(std::lround((clipActive(state) ? 120 : 88) * pixelScale));
-    const int height = static_cast<int>(std::lround(32 * pixelScale));
+SDL_Rect recordingButton(const SDL_Rect &bounds, double pixelScale) {
+    const int size = static_cast<int>(std::lround(32 * pixelScale));
     const int inset = static_cast<int>(std::lround(8 * pixelScale));
-    return {bounds.x + bounds.w - width - inset, bounds.y + bounds.h - height - inset,
-            width, height};
+    return {bounds.x + bounds.w - size - inset, bounds.y + bounds.h - size - inset,
+            size, size};
 }
 
 void renderRecordingHud(SDL_Renderer *renderer, const SDL_Rect &bounds,
@@ -1224,7 +1223,7 @@ void renderStream(SDL_Renderer *renderer, TextureState &texture,
         SDL_RenderCopy(renderer, texture.texture, &source, &destination);
     }
 
-    recordButton = recordingButton(bounds, recording.clip.state, pixelScale);
+    recordButton = recordingButton(bounds, pixelScale);
     const int rightEdge = recordButton.x - 6;
     const SDL_Rect pill = renderStatusOverlay(
         renderer, stream, cameraName, bounds, fps, rightEdge, quality);
@@ -1784,7 +1783,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     configureMacApplicationMenu();
-    installMacPinchMonitor();
+    installMacInputMonitor(window);
     applyWindowLayout(window, settings, true);
     SDL_SetWindowAlwaysOnTop(window, state.alwaysOnTop ? SDL_TRUE : SDL_FALSE);
 
@@ -1828,7 +1827,7 @@ int main(int argc, char **argv) {
     int width = 0, height = 0;
     LayoutGeometry geometry = layoutGeometry(settings);
     Clock::time_point now = Clock::now();
-    bool dragging = false;
+    SDL_Point lastDragPoint{};
     int dragCell = -1;
     int recordingInTitle = 0;
 
@@ -1898,7 +1897,9 @@ int main(int argc, char **argv) {
                                   mouseX, mouseY);
             }
             if (event.type == SDL_MOUSEBUTTONDOWN &&
+                event.button.which == kCameraMonitorFeedMouse &&
                 event.button.button == SDL_BUTTON_LEFT) {
+                dragCell = -1;
                 const SDL_Point at = outputPoint(event.button.x, event.button.y);
                 const int index = cellAt(at);
                 if (index >= 0) {
@@ -1913,21 +1914,22 @@ int main(int argc, char **argv) {
                         zoom.touch(now);
                         zoom.resetToFit(now);
                     } else {
-                        dragging = true;
+                        lastDragPoint = at;
                         dragCell = index;
                     }
                 }
             }
             if (event.type == SDL_MOUSEBUTTONUP &&
+                event.button.which == kCameraMonitorFeedMouse &&
                 event.button.button == SDL_BUTTON_LEFT) {
-                dragging = false;
+                dragCell = -1;
             }
-            if (event.type == SDL_MOUSEMOTION && dragging &&
-                (event.motion.state & SDL_BUTTON_LMASK) &&
+            if (event.type == SDL_MOUSEMOTION &&
+                event.motion.which == kCameraMonitorFeedMouse && dragCell >= 0 &&
                 dragCell < static_cast<int>(cameras.size())) {
-                const SDL_Point origin = outputPoint(0, 0);
-                const SDL_Point delta = outputPoint(event.motion.xrel, event.motion.yrel);
-                panCell(dragCell, delta.x - origin.x, delta.y - origin.y);
+                const SDL_Point at = outputPoint(event.motion.x, event.motion.y);
+                panCell(dragCell, at.x - lastDragPoint.x, at.y - lastDragPoint.y);
+                lastDragPoint = at;
             }
             if (event.type == SDL_KEYDOWN && !event.key.repeat) {
                 if (event.key.keysym.sym == SDLK_ESCAPE ||
@@ -1952,7 +1954,7 @@ int main(int argc, char **argv) {
         }
         if (openSettings) {
             editSettings();
-            dragging = false;
+            dragCell = -1;
             SDL_GetRendererOutputSize(renderer, &width, &height);
             geometry = layoutGeometry(settings);
         }

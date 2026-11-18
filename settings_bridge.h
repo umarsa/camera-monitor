@@ -39,12 +39,15 @@ struct CameraMonitorRecordingButton {
     const char *cameraName;
 };
 
+// Device ID for pointer events forwarded from the native monitor window.
+constexpr unsigned int kCameraMonitorFeedMouse = 0x43414dU;
+
 struct SDL_Window;
 
 extern "C" {
 void configureMacWindowAspect(SDL_Window *window, double width, double height);
 void configureMacApplicationMenu(void);
-void installMacPinchMonitor(void);
+void installMacInputMonitor(SDL_Window *window);
 void updateMacRecordingButtons(SDL_Window *window, int width, int height,
                                const CameraMonitorRecordingButton *buttons, int count);
 unsigned int consumeMacRecordingRequests(void);

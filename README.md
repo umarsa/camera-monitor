@@ -89,8 +89,7 @@ kept outside the repository.
 
 Camera Monitor has no telemetry, analytics, cloud account, or update service.
 It opens direct RTSP connections only to the camera addresses configured in
-Settings. The app decodes preview video in memory. Click **Record** to save a
-clip to disk.
+Settings. The app decodes preview video in memory. Click the red record circle to start a clip.
 
 The settings file can contain complete RTSP URLs, including credentials. File
 permissions restrict it to the current macOS user, but its Base64 fields are not
@@ -177,8 +176,8 @@ new Mac.
 
 ## Record a clip
 
-Click **Record** on a live camera. The tile gets a red frame and a recording
-timer. Click **Stop & Save** on that tile to finish the clip. Use **Camera
+Click the red circle on a live camera. The tile gets a red frame and a recording
+timer. Click the stop square in the same spot to save the clip. Use **Camera
 Monitor > Open Recordings Folder** to view clips in
 `~/Movies/Camera Monitor` in Finder.
 

@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -114,6 +115,7 @@ NSAttributedString *developerCredit(NSFont *font) {
 @end
 
 @interface CameraRecordingButton : NSButton
+@property(nonatomic) CameraMonitorRecordingButtonState recordingState;
 - (void)requestRecording:(id)sender;
 @end
 
@@ -121,6 +123,26 @@ NSAttributedString *developerCredit(NSFont *font) {
 - (BOOL)acceptsFirstMouse:(NSEvent *)event {
     (void)event;
     return YES;
+}
+
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    NSRect disc = NSInsetRect(self.bounds, 1, 1);
+    NSBezierPath *rim = [NSBezierPath bezierPathWithOvalInRect:disc];
+    [[NSColor colorWithWhite:self.highlighted ? 0.28 : 0.08 alpha:0.92] setFill];
+    [rim fill];
+    [[NSColor colorWithWhite:1 alpha:0.8] setStroke];
+    [rim stroke];
+
+    const BOOL ready = self.recordingState == CAMERA_MONITOR_RECORD_BUTTON_READY;
+    const CGFloat side = ready ? 16 : 13;
+    NSRect glyph = NSMakeRect(NSMidX(disc) - side / 2, NSMidY(disc) - side / 2, side, side);
+    NSBezierPath *shape = ready ? [NSBezierPath bezierPathWithOvalInRect:glyph] :
+        [NSBezierPath bezierPathWithRoundedRect:glyph xRadius:2 yRadius:2];
+    NSColor *colour = !self.enabled ? NSColor.grayColor :
+        ready ? NSColor.systemRedColor : NSColor.whiteColor;
+    [colour setFill];
+    [shape fill];
 }
 
 - (void)requestRecording:(id)sender {
@@ -157,35 +179,28 @@ extern "C" void updateMacRecordingButtons(
                 button.tag = tag;
                 button.target = button;
                 button.action = @selector(requestRecording:);
-                button.bezelStyle = NSBezelStyleRounded;
+                button.bordered = NO;
+                button.title = @"";
                 button.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
                 [view addSubview:button positioned:NSWindowAbove relativeTo:nil];
             } else if (!NSEqualRects(button.frame, frame)) {
                 button.frame = frame;
             }
 
-            NSString *title = @"Record";
-            NSString *label = @"Record";
-            switch (item.state) {
-                case CAMERA_MONITOR_RECORD_BUTTON_READY:
-                    title = @"● Record";
-                    break;
-                case CAMERA_MONITOR_RECORD_BUTTON_ACTIVE:
-                    title = @"■ Stop & Save";
-                    label = @"Stop and Save";
-                    break;
-                case CAMERA_MONITOR_RECORD_BUTTON_SAVING:
-                    title = @"Saving…";
-                    label = title;
-                    break;
+            if (button.recordingState != item.state) {
+                button.recordingState = item.state;
+                button.enabled = item.state != CAMERA_MONITOR_RECORD_BUTTON_SAVING;
+                button.needsDisplay = YES;
             }
-            if (![button.title isEqualToString:title]) button.title = title;
-            button.enabled = item.state != CAMERA_MONITOR_RECORD_BUTTON_SAVING;
+            NSString *label = @"Record";
+            if (item.state == CAMERA_MONITOR_RECORD_BUTTON_ACTIVE) label = @"Stop and save";
+            if (item.state == CAMERA_MONITOR_RECORD_BUTTON_SAVING) label = @"Saving";
             NSString *camera = [NSString stringWithUTF8String:item.cameraName];
             NSString *accessibilityLabel = camera ? [NSString stringWithFormat:@"%@ %@", label, camera]
                                                   : label;
             if (![button.accessibilityLabel isEqualToString:accessibilityLabel]) {
                 button.accessibilityLabel = accessibilityLabel;
+                button.toolTip = accessibilityLabel;
             }
         }
     }
@@ -641,19 +656,44 @@ extern "C" void configureMacApplicationMenu(void) {
     [applicationMenu insertItem:recordings atIndex:[applicationMenu indexOfItem:settings] + 1];
 }
 
-// SDL does not turn trackpad pinches into SDL_MULTIGESTURE on macOS, so
-// forward the native magnify gesture as one. dDist carries Apple's
-// magnification delta (scale change, roughly -1..1 per gesture).
-extern "C" void installMacPinchMonitor(void) {
-    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskMagnify
-                                          handler:^NSEvent *(NSEvent *event) {
-        SDL_Event gesture;
-        std::memset(&gesture, 0, sizeof gesture);
-        gesture.type = SDL_MULTIGESTURE;
-        gesture.mgesture.timestamp = SDL_GetTicks();
-        gesture.mgesture.numFingers = 2;
-        gesture.mgesture.dDist = static_cast<float>(event.magnification);
-        SDL_PushEvent(&gesture);
+// Read feed clicks from AppKit alongside the native recording buttons. SDL's
+// Cocoa backend can omit these mouse events while still delivering scrolling.
+extern "C" void installMacInputMonitor(SDL_Window *window) {
+    NSWindow *monitorWindow = nativeWindow(window);
+    if (!monitorWindow) return;
+    const NSEventMask mask = NSEventMaskMagnify | NSEventMaskLeftMouseDown |
+                             NSEventMaskLeftMouseDragged | NSEventMaskLeftMouseUp;
+    [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent *(NSEvent *event) {
+        if (event.window != monitorWindow || NSApp.modalWindow) return event;
+        SDL_Event input{};
+        if (event.type == NSEventTypeMagnify) {
+            input.type = SDL_MULTIGESTURE;
+            input.mgesture.numFingers = 2;
+            input.mgesture.dDist = static_cast<float>(event.magnification);
+        } else {
+            NSView *view = monitorWindow.contentView;
+            NSPoint p = [view convertPoint:event.locationInWindow fromView:nil];
+            if (event.type == NSEventTypeLeftMouseDown && !NSPointInRect(p, view.bounds))
+                return event;
+            const int x = static_cast<int>(std::floor(p.x - NSMinX(view.bounds)));
+            const int y = static_cast<int>(std::floor(view.isFlipped ?
+                p.y - NSMinY(view.bounds) : NSMaxY(view.bounds) - p.y));
+            if (event.type == NSEventTypeLeftMouseDragged) {
+                input.type = SDL_MOUSEMOTION;
+                input.motion.which = kCameraMonitorFeedMouse;
+                input.motion.x = x;
+                input.motion.y = y;
+            } else {
+                input.type = event.type == NSEventTypeLeftMouseDown ? SDL_MOUSEBUTTONDOWN :
+                                                                     SDL_MOUSEBUTTONUP;
+                input.button.which = kCameraMonitorFeedMouse;
+                input.button.button = SDL_BUTTON_LEFT;
+                input.button.clicks = static_cast<Uint8>(event.clickCount);
+                input.button.x = x;
+                input.button.y = y;
+            }
+        }
+        SDL_PushEvent(&input);
         return event;
     }];
 }
