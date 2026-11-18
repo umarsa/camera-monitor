@@ -16,7 +16,7 @@ void recoverInterruptedClips();
 
 class ClipRecorder {
 public:
-    enum class State { Idle, Starting, Recording, Saving, Saved, Interrupted, Empty, Failed };
+    enum class State { Idle, Starting, Recording, Saving, Saved, Interrupted, Empty, Unavailable, Failed };
     using Clock = std::chrono::steady_clock;
 
     struct Status {
@@ -39,7 +39,7 @@ public:
 private:
     bool open(AVFormatContext &input, AVStream &stream);
     void finish(bool connectionLost);
-    bool write(const AVStream &stream, const AVPacket &packet);
+    bool write(Clock::time_point receivedAt, const AVStream &stream, const AVPacket &packet);
     bool checkpoint();
     bool close(bool save);
     void complete(State state);
@@ -58,6 +58,9 @@ private:
     bool mp4_ = false;
     int64_t origin_;
     int64_t lastDts_;
+    int64_t lastDuration_ = 0;
+    int64_t checkpointEndDts_ = 0;
+    Clock::time_point firstPacketAt_{};
     int64_t frameTicks_ = 1;
     int64_t clipEndUs_ = 0;
     bool hasVideo_ = false;

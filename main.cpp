@@ -1164,6 +1164,7 @@ void renderRecordingHud(SDL_Renderer *renderer, const SDL_Rect &bounds,
         case ClipState::Saved: badge = "CLIP SAVED " + clipTime(status.seconds); break;
         case ClipState::Interrupted: badge = "STREAM LOST. CLIP SAVED"; break;
         case ClipState::Empty: badge = "NO CLIP CAPTURED"; break;
+        case ClipState::Unavailable: badge = "CAMERA NOT LIVE"; break;
         case ClipState::Failed: badge = "CLIP COULD NOT SAVE"; break;
         case ClipState::Idle: return;
     }

@@ -97,8 +97,9 @@ void ClipRecorder::toggle(bool canStart) {
     if (status_.state == State::Starting || status_.state == State::Recording) {
         status_.state = State::Saving;
         status_.changedAt = now;
-    } else if (status_.state != State::Saving && canStart && connected_) {
-        status_ = {State::Starting, now, {}, 0};
+    } else if (status_.state != State::Saving) {
+        const State next = canStart && connected_ ? State::Starting : State::Unavailable;
+        status_ = {next, now, {}, 0};
     }
 }
 
@@ -150,27 +151,47 @@ bool ClipRecorder::open(AVFormatContext &input, AVStream &stream) {
     return result >= 0;
 }
 
-bool ClipRecorder::write(const AVStream &stream, const AVPacket &source) {
+bool ClipRecorder::write(Clock::time_point receivedAt, const AVStream &stream,
+                         const AVPacket &source) {
     AVPacket *packet = av_packet_clone(&source);
     if (!packet) return false;
 
+    if (!hasVideo_) firstPacketAt_ = receivedAt;
+    const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+        receivedAt - firstPacketAt_).count();
+    const int64_t arrival = av_rescale_q(elapsed, AV_TIME_BASE_Q, stream.time_base);
+    const int64_t timestamp = packet->dts != AV_NOPTS_VALUE ? packet->dts : packet->pts;
+    if (origin_ == AV_NOPTS_VALUE && timestamp != AV_NOPTS_VALUE) origin_ = timestamp - arrival;
     if (packet->duration <= 0) packet->duration = frameTicks_;
-    if (packet->pts == AV_NOPTS_VALUE && packet->dts == AV_NOPTS_VALUE) {
-        packet->dts = lastDts_ == AV_NOPTS_VALUE ? 0 : lastDts_ + frameTicks_;
+    if (timestamp == AV_NOPTS_VALUE) {
+        packet->pts = packet->dts = arrival;
+    } else {
+        if (packet->pts == AV_NOPTS_VALUE) packet->pts = timestamp;
+        packet->pts -= origin_;
+        if (packet->dts != AV_NOPTS_VALUE || mp4_) packet->dts = timestamp - origin_;
     }
-    if (packet->dts == AV_NOPTS_VALUE && mp4_) packet->dts = packet->pts;
-    if (packet->pts == AV_NOPTS_VALUE) packet->pts = packet->dts;
-    if (origin_ == AV_NOPTS_VALUE) {
-        origin_ = packet->dts == AV_NOPTS_VALUE ? packet->pts : packet->dts;
-    }
-    lastDts_ = packet->dts;
-    if (packet->dts != AV_NOPTS_VALUE) packet->dts -= origin_;
-    packet->pts -= origin_;
-    const int64_t endUs = av_rescale_q(packet->pts + packet->duration, stream.time_base, AV_TIME_BASE_Q);
 
     packet->stream_index = 0;
     packet->pos = -1;
-    av_packet_rescale_ts(packet, stream.time_base, output_->streams[0]->time_base);
+    const AVRational outputTimeBase = output_->streams[0]->time_base;
+    av_packet_rescale_ts(packet, stream.time_base, outputTimeBase);
+
+    // RTP can repeat a timestamp, send one late, or omit it. Keep decode time
+    // increasing at the muxer's precision and shift presentation by the same amount.
+    if (packet->dts != AV_NOPTS_VALUE) {
+        const int64_t minimum = lastDts_ == AV_NOPTS_VALUE
+            ? 0 : std::max(lastDts_ + 1, checkpointEndDts_);
+        if (packet->dts < minimum) {
+            packet->pts += minimum - packet->dts;
+            packet->dts = minimum;
+        }
+        if (mp4_ && packet->pts < packet->dts) packet->pts = packet->dts;
+        lastDts_ = packet->dts;
+        lastDuration_ = packet->duration;
+    }
+    const int64_t endUs = av_rescale_q(packet->pts + packet->duration, outputTimeBase,
+                                       AV_TIME_BASE_Q);
+
     const int result = av_write_frame(output_, packet);
     av_packet_free(&packet);
     if (result < 0) return false;
@@ -191,6 +212,7 @@ bool ClipRecorder::checkpoint() {
         fsetxattr(partialDescriptor_, kCheckpointAttribute, &info.st_size,
                   sizeof info.st_size, 0, 0) != 0) return false;
     lastCheckpoint_ = Clock::now();
+    if (mp4_ && lastDts_ != AV_NOPTS_VALUE) checkpointEndDts_ = lastDts_ + lastDuration_;
     recoverable_ = true;
     return true;
 }
@@ -216,6 +238,7 @@ bool ClipRecorder::close(bool save) {
     partialPath_.clear();
     finalPath_.clear();
     origin_ = lastDts_ = AV_NOPTS_VALUE;
+    lastDuration_ = checkpointEndDts_ = 0;
     hasVideo_ = false;
     return saved;
 }
@@ -257,7 +280,7 @@ void ClipRecorder::process(Clock::time_point packetReceivedAt, AVFormatContext &
         }
     }
     if (!output_ || packetReceivedAt < current.changedAt) return;
-    if (!write(stream, packet)) {
+    if (!write(packetReceivedAt, stream, packet)) {
         close(false);
         complete(State::Failed);
         return;
