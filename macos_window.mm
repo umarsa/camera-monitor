@@ -276,7 +276,8 @@ extern "C" unsigned int consumeMacRecordingRequests(void) {
     NSSegmentedControl *_cameraCount;
     NSMutableArray *_rowLabels;
     NSMutableArray *_nameFields;
-    NSMutableArray *_urlFields;
+    NSMutableArray *_mainFields;
+    NSMutableArray *_secondaryFields;
     NSMutableArray *_delayPopups;
     NSMutableArray *_layoutButtons;
     NSInteger _selectedLayout;
@@ -297,7 +298,8 @@ extern "C" unsigned int consumeMacRecordingRequests(void) {
     _accepted = NO;
     _rowLabels = [[NSMutableArray alloc] init];
     _nameFields = [[NSMutableArray alloc] init];
-    _urlFields = [[NSMutableArray alloc] init];
+    _mainFields = [[NSMutableArray alloc] init];
+    _secondaryFields = [[NSMutableArray alloc] init];
     _delayPopups = [[NSMutableArray alloc] init];
     _layoutButtons = [[NSMutableArray alloc] init];
 
@@ -313,7 +315,7 @@ extern "C" unsigned int consumeMacRecordingRequests(void) {
 
     NSView *content = _window.contentView;
     NSTextField *intro = label(
-        @"Choose how many RTSP cameras to display and how they are arranged.",
+        @"Secondary is used for preview. Zoom uses Main. Recording saves both.",
         NSMakeRect(24, 516, 712, 20));
     intro.textColor = [NSColor secondaryLabelColor];
     [content addSubview:intro];
@@ -352,9 +354,12 @@ extern "C" unsigned int consumeMacRecordingRequests(void) {
     NSTextField *nameHeader = label(@"Camera name", NSMakeRect(55, 322, 130, 20));
     nameHeader.textColor = [NSColor secondaryLabelColor];
     [content addSubview:nameHeader];
-    NSTextField *urlHeader = label(@"RTSP URL", NSMakeRect(200, 322, 420, 20));
-    urlHeader.textColor = [NSColor secondaryLabelColor];
-    [content addSubview:urlHeader];
+    NSTextField *mainHeader = label(@"Main URL", NSMakeRect(200, 322, 205, 20));
+    mainHeader.textColor = [NSColor secondaryLabelColor];
+    [content addSubview:mainHeader];
+    NSTextField *secondaryHeader = label(@"Secondary URL (optional)", NSMakeRect(417, 322, 203, 20));
+    secondaryHeader.textColor = [NSColor secondaryLabelColor];
+    [content addSubview:secondaryHeader];
     NSTextField *delayHeader = label(@"Delay", NSMakeRect(634, 322, 102, 20));
     delayHeader.textColor = [NSColor secondaryLabelColor];
     [content addSubview:delayHeader];
@@ -375,14 +380,26 @@ extern "C" unsigned int consumeMacRecordingRequests(void) {
         [content addSubview:nameField];
         [nameField release];
 
-        NSTextField *urlField = [[NSTextField alloc]
-            initWithFrame:NSMakeRect(200, y, 420, 26)];
-        NSString *url = [NSString stringWithUTF8String:settings->cameras[index].url];
-        urlField.stringValue = url ? url : @"";
-        urlField.placeholderString = @"rtsp://camera-address/stream";
-        [_urlFields addObject:urlField];
-        [content addSubview:urlField];
-        [urlField release];
+        NSTextField *mainField = [[NSTextField alloc]
+            initWithFrame:NSMakeRect(200, y, 205, 26)];
+        NSString *main = [NSString stringWithUTF8String:settings->cameras[index].mainUrl];
+        mainField.stringValue = main ? main : @"";
+        mainField.placeholderString = @"rtsp://camera/main";
+        mainField.accessibilityLabel = [NSString stringWithFormat:@"Camera %ld Main URL", index + 1];
+        [_mainFields addObject:mainField];
+        [content addSubview:mainField];
+        [mainField release];
+
+        NSTextField *secondaryField = [[NSTextField alloc]
+            initWithFrame:NSMakeRect(417, y, 203, 26)];
+        NSString *secondary = [NSString stringWithUTF8String:settings->cameras[index].secondaryUrl];
+        secondaryField.stringValue = secondary ? secondary : @"";
+        secondaryField.placeholderString = @"rtsp://camera/secondary";
+        secondaryField.accessibilityLabel =
+            [NSString stringWithFormat:@"Camera %ld Secondary URL", index + 1];
+        [_secondaryFields addObject:secondaryField];
+        [content addSubview:secondaryField];
+        [secondaryField release];
 
         NSPopUpButton *delayPopup = [[NSPopUpButton alloc]
             initWithFrame:NSMakeRect(634, y, 102, 26) pullsDown:NO];
@@ -460,7 +477,8 @@ extern "C" unsigned int consumeMacRecordingRequests(void) {
     [_cameraCount release];
     [_rowLabels release];
     [_nameFields release];
-    [_urlFields release];
+    [_mainFields release];
+    [_secondaryFields release];
     [_delayPopups release];
     [_layoutButtons release];
     [super dealloc];
@@ -472,7 +490,8 @@ extern "C" unsigned int consumeMacRecordingRequests(void) {
         BOOL visible = index < count;
         [(NSTextField *)_rowLabels[index] setHidden:!visible];
         [(NSTextField *)_nameFields[index] setHidden:!visible];
-        [(NSTextField *)_urlFields[index] setHidden:!visible];
+        [(NSTextField *)_mainFields[index] setHidden:!visible];
+        [(NSTextField *)_secondaryFields[index] setHidden:!visible];
         [(NSPopUpButton *)_delayPopups[index] setHidden:!visible];
     }
     for (NSButton *button in _layoutButtons) {
@@ -495,17 +514,29 @@ extern "C" unsigned int consumeMacRecordingRequests(void) {
     (void)sender;
     const NSInteger count = _cameraCount.selectedSegment + 1;
     for (NSInteger index = 0; index < count; ++index) {
-        NSString *url = trimmed([(NSTextField *)_urlFields[index] stringValue]);
-        NSString *lower = url.lowercaseString;
-        if (![lower hasPrefix:@"rtsp://"] && ![lower hasPrefix:@"rtsps://"]) {
+        NSTextField *mainField = _mainFields[index];
+        NSTextField *secondaryField = _secondaryFields[index];
+        NSString *main = trimmed(mainField.stringValue);
+        NSString *secondary = trimmed(secondaryField.stringValue);
+        const auto valid = [](NSString *url) {
+            return ([url hasPrefix:@"rtsp://"] || [url hasPrefix:@"rtsps://"]) &&
+                   [url lengthOfBytesUsingEncoding:NSUTF8StringEncoding] < CAMERA_MONITOR_URL_CAPACITY;
+        };
+        NSTextField *invalid = nil;
+        NSString *message = @"Enter an RTSP URL beginning with rtsp:// or rtsps://.";
+        if (!valid(main)) invalid = mainField;
+        else if (secondary.length && !valid(secondary)) invalid = secondaryField;
+        else if ([main isEqualToString:secondary]) {
+            invalid = secondaryField;
+            message = @"Enter a different Secondary URL or leave it blank.";
+        }
+        if (invalid) {
             NSAlert *alert = [[NSAlert alloc] init];
-            alert.messageText = [NSString stringWithFormat:
-                @"Camera %ld needs an RTSP URL", index + 1];
-            alert.informativeText =
-                @"Enter a URL beginning with rtsp:// or rtsps://.";
+            alert.messageText = invalid.accessibilityLabel;
+            alert.informativeText = message;
             [alert runModal];
             [alert release];
-            [_window makeFirstResponder:_urlFields[index]];
+            [_window makeFirstResponder:invalid];
             return;
         }
     }
@@ -518,11 +549,14 @@ extern "C" unsigned int consumeMacRecordingRequests(void) {
         if (name.length == 0) {
             name = [NSString stringWithFormat:@"Camera %ld", index + 1];
         }
-        NSString *url = trimmed([(NSTextField *)_urlFields[index] stringValue]);
+        NSString *main = trimmed([(NSTextField *)_mainFields[index] stringValue]);
+        NSString *secondary = trimmed([(NSTextField *)_secondaryFields[index] stringValue]);
         std::snprintf(_settings->cameras[index].name,
                       CAMERA_MONITOR_NAME_CAPACITY, "%s", name.UTF8String);
-        std::snprintf(_settings->cameras[index].url,
-                      CAMERA_MONITOR_URL_CAPACITY, "%s", url.UTF8String);
+        std::snprintf(_settings->cameras[index].mainUrl,
+                      CAMERA_MONITOR_URL_CAPACITY, "%s", main.UTF8String);
+        std::snprintf(_settings->cameras[index].secondaryUrl,
+                      CAMERA_MONITOR_URL_CAPACITY, "%s", secondary.UTF8String);
         _settings->cameras[index].delaySeconds = static_cast<int>(
             [(NSPopUpButton *)_delayPopups[index] selectedItem].tag);
     }

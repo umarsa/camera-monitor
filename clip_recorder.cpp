@@ -83,15 +83,15 @@ void recoverInterruptedClips() {
     }
 }
 
-ClipRecorder::ClipRecorder(const std::string &cameraName)
-    : name_(safeCameraName(cameraName)), origin_(AV_NOPTS_VALUE), lastDts_(AV_NOPTS_VALUE) {}
+ClipRecorder::ClipRecorder(const std::string &cameraName, const char *variant)
+    : name_(safeCameraName(cameraName) + variant), origin_(AV_NOPTS_VALUE), lastDts_(AV_NOPTS_VALUE) {}
 
 ClipRecorder::Status ClipRecorder::status() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return status_;
 }
 
-void ClipRecorder::toggle(bool canStart) {
+void ClipRecorder::toggle(bool canStart, std::time_t fileTime) {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto now = Clock::now();
     if (status_.state == State::Starting || status_.state == State::Recording) {
@@ -99,11 +99,11 @@ void ClipRecorder::toggle(bool canStart) {
         status_.changedAt = now;
     } else if (status_.state != State::Saving) {
         const State next = canStart && connected_ ? State::Starting : State::Unavailable;
-        status_ = {next, now, {}, 0};
+        status_ = {next, now, {}, 0, fileTime};
     }
 }
 
-bool ClipRecorder::open(AVFormatContext &input, AVStream &stream) {
+bool ClipRecorder::open(AVFormatContext &input, AVStream &stream, std::time_t fileTime) {
     const auto codec = stream.codecpar->codec_id;
     mp4_ = codec == AV_CODEC_ID_H264 || codec == AV_CODEC_ID_HEVC;
     const char *format = mp4_ ? "mp4" : "matroska";
@@ -114,9 +114,8 @@ bool ClipRecorder::open(AVFormatContext &input, AVStream &stream) {
 
     const std::string directory = recordingsDirectory();
     if (!ensureRecordingsDirectory(directory)) return false;
-    const std::time_t now = std::time(nullptr);
     std::tm local{};
-    localtime_r(&now, &local);
+    localtime_r(&fileTime, &local);
     char date[32]{};
     std::strftime(date, sizeof date, "%Y-%m-%d %H-%M-%S", &local);
     const std::string base = name_ + " - " + date + " - ";
@@ -273,7 +272,7 @@ void ClipRecorder::process(Clock::time_point packetReceivedAt, AVFormatContext &
     }
     if (current.state == State::Starting && !output_) {
         if (packetReceivedAt < current.changedAt || !(packet.flags & AV_PKT_FLAG_KEY)) return;
-        if (!open(input, stream)) {
+        if (!open(input, stream, current.fileTime)) {
             close(false);
             complete(State::Failed);
             return;

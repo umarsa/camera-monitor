@@ -52,6 +52,7 @@ constexpr size_t kMaximumDelayedPacketBytes = 96 * 1024 * 1024;
 constexpr double kMaximumZoom = 8.0;
 constexpr auto kZoomResetAfter = 30s;
 constexpr auto kZoomResetAnimation = 300ms;
+constexpr auto kRecordingConnectGrace = 12s;
 
 std::atomic<bool> gRunning{true};
 
@@ -147,7 +148,7 @@ bool loadLegacyConfig(const std::string &path, CameraMonitorSettings &settings,
         const int index = settings.cameraCount++;
         copySetting(settings.cameras[index].name,
                     CAMERA_MONITOR_NAME_CAPACITY, key);
-        copySetting(settings.cameras[index].url,
+        copySetting(settings.cameras[index].mainUrl,
                     CAMERA_MONITOR_URL_CAPACITY, value);
     }
 
@@ -189,7 +190,8 @@ bool loadSavedSettings(const std::string &path, CameraMonitorSettings &settings)
     bool versionSeen = false;
     while (std::getline(input, line)) {
         if (line == "CAMERA_MONITOR_SETTINGS_V1" ||
-            line == "CAMERA_MONITOR_SETTINGS_V2") {
+            line == "CAMERA_MONITOR_SETTINGS_V2" ||
+            line == "CAMERA_MONITOR_SETTINGS_V3") {
             versionSeen = true;
             continue;
         }
@@ -208,7 +210,12 @@ bool loadSavedSettings(const std::string &path, CameraMonitorSettings &settings)
             }
             if (key == "url" + std::to_string(index) &&
                 decodeSetting(value, decoded)) {
-                copySetting(loaded.cameras[index].url,
+                copySetting(loaded.cameras[index].mainUrl,
+                            CAMERA_MONITOR_URL_CAPACITY, decoded);
+            }
+            if (key == "secondary" + std::to_string(index) &&
+                decodeSetting(value, decoded)) {
+                copySetting(loaded.cameras[index].secondaryUrl,
                             CAMERA_MONITOR_URL_CAPACITY, decoded);
             }
             if (key == "delay" + std::to_string(index)) {
@@ -230,8 +237,11 @@ bool loadSavedSettings(const std::string &path, CameraMonitorSettings &settings)
         }
     }
     for (int index = 0; index < loaded.cameraCount; ++index) {
-        const std::string url = loaded.cameras[index].url;
-        if (url.rfind("rtsp://", 0) != 0 && url.rfind("rtsps://", 0) != 0) {
+        const std::string main = loaded.cameras[index].mainUrl;
+        const std::string secondary = loaded.cameras[index].secondaryUrl;
+        if ((main.rfind("rtsp://", 0) != 0 && main.rfind("rtsps://", 0) != 0) ||
+            (!secondary.empty() && secondary.rfind("rtsp://", 0) != 0 &&
+             secondary.rfind("rtsps://", 0) != 0)) {
             return false;
         }
     }
@@ -245,14 +255,16 @@ bool saveSettings(const std::string &path,
     {
         std::ofstream output(temporary, std::ios::trunc);
         if (!output) return false;
-        output << "CAMERA_MONITOR_SETTINGS_V2\n";
+        output << "CAMERA_MONITOR_SETTINGS_V3\n";
         output << "count=" << settings.cameraCount << '\n';
         output << "layout=" << settings.layout << '\n';
         for (int index = 0; index < CAMERA_MONITOR_MAX_CAMERAS; ++index) {
             output << "name" << index << '='
                    << encodeSetting(settings.cameras[index].name) << '\n';
             output << "url" << index << '='
-                   << encodeSetting(settings.cameras[index].url) << '\n';
+                   << encodeSetting(settings.cameras[index].mainUrl) << '\n';
+            output << "secondary" << index << '='
+                   << encodeSetting(settings.cameras[index].secondaryUrl) << '\n';
             output << "delay" << index << '='
                    << settings.cameras[index].delaySeconds << '\n';
         }
@@ -323,13 +335,14 @@ struct VideoFrame {
 
 class CameraStream {
 public:
-    CameraStream(std::string name, std::string url, int delaySeconds)
+    CameraStream(std::string name, std::string url, int delaySeconds,
+                 const char *recordingVariant = "")
         : name_(std::move(name)),
           url_(std::move(url)),
           host_(hostFromRtspUrl(url_)),
           delaySeconds_(std::clamp(delaySeconds, 0, kMaximumDelaySeconds)),
           delayUs_(static_cast<int64_t>(delaySeconds_) * 1'000'000),
-          recorder_(name_) {}
+          recorder_(name_, recordingVariant) {}
 
     ~CameraStream() { stop(); }
 
@@ -339,18 +352,35 @@ public:
     void start() {
         if (worker_.joinable()) return;
         stopRequested_.store(false);
+        state_.store(StreamState::Connecting);
+        {
+            std::lock_guard<std::mutex> lock(frameMutex_);
+            latest_ = {};
+        }
         worker_ = std::thread(&CameraStream::run, this);
     }
 
+    void requestStop() { stopRequested_.store(true); }
+
     void stop() {
-        stopRequested_.store(true);
+        requestStop();
         if (worker_.joinable()) worker_.join();
         state_.store(StreamState::Stopped);
     }
 
+    void setDemand(bool needed) {
+        if (worker_.joinable() && state() == StreamState::Stopped) worker_.join();
+        if (needed) start();
+        else if (worker_.joinable()) requestStop();
+    }
+
     ClipRecorder::Status recordingStatus() const { return recorder_.status(); }
-    bool canRecord() const { return state() == StreamState::Live && isFresh(); }
-    void toggleRecording() { recorder_.toggle(canRecord()); }
+    bool canRecord() const {
+        return !stopRequested_.load() && state() == StreamState::Live && isFresh();
+    }
+    void toggleRecording(std::time_t fileTime = std::time(nullptr)) {
+        recorder_.toggle(canRecord(), fileTime);
+    }
 
     StreamState state() const { return state_.load(); }
     const std::string &host() const { return host_; }
@@ -968,7 +998,7 @@ void drawText(SDL_Renderer *renderer, const std::string &text, int x, int y,
 
 SDL_Rect renderStatusOverlay(SDL_Renderer *renderer, CameraStream &stream,
                              const std::string &cameraName,
-                             const SDL_Rect &bounds, int fps, int rightEdge) {
+                             const SDL_Rect &bounds, int fps, int rightEdge, const char *quality) {
     const int scale = bounds.w < 500 ? 1 : 2;
     const StreamState currentState = stream.state();
     const bool fresh = stream.isFresh();
@@ -986,16 +1016,17 @@ SDL_Rect renderStatusOverlay(SDL_Renderer *renderer, CameraStream &stream,
     const int dotSize = 5 * scale;
     const int maxChars = std::max(0, (rightEdge - bounds.x - 35 - dotSize) / (6 * scale));
     const std::string fpsLabel = !warning && fps > 0 ? std::to_string(fps) + " FPS" : "";
-    std::string stateLabel = displayedState;
+    const std::string sourceLabel = displayedState + quality;
+    std::string stateLabel = sourceLabel;
     if (stream.delaySeconds() > 0) {
         stateLabel += "  " + std::to_string(stream.delaySeconds()) + "S DELAY";
     }
     if (displayName.size() + 4 + stateLabel.size() + fpsLabel.size() <=
         static_cast<size_t>(maxChars) && !fpsLabel.empty()) {
-        stateLabel = displayedState + "  " + fpsLabel +
-                     stateLabel.substr(displayedState.size());
+        stateLabel = sourceLabel + "  " + fpsLabel +
+                     stateLabel.substr(sourceLabel.size());
     }
-    if (stateLabel.size() + 3 > static_cast<size_t>(maxChars)) stateLabel = displayedState;
+    if (stateLabel.size() + 3 > static_cast<size_t>(maxChars)) stateLabel = sourceLabel;
     const int nameSpace = maxChars - static_cast<int>(stateLabel.size()) - 2;
     const std::string title = nameSpace > 0
         ? displayName.substr(0, nameSpace) + "  " + stateLabel : stateLabel;
@@ -1117,6 +1148,11 @@ bool clipActive(ClipState state) {
     return state == ClipState::Starting || state == ClipState::Recording;
 }
 
+struct CameraRecordingStatus {
+    ClipRecorder::Status clip;
+    const char *badge = nullptr;
+};
+
 std::string clipTime(int seconds) {
     char time[24];
     std::snprintf(time, sizeof time, "%02d:%02d", seconds / 60, seconds % 60);
@@ -1132,17 +1168,20 @@ SDL_Rect recordingButton(const SDL_Rect &bounds, ClipState state, double pixelSc
 }
 
 void renderRecordingHud(SDL_Renderer *renderer, const SDL_Rect &bounds,
-                        const ClipRecorder::Status &status, Clock::time_point now) {
+                        const CameraRecordingStatus &recording, Clock::time_point now) {
+    const auto &status = recording.clip;
     const bool active = clipActive(status.state);
     const int scale = overlayScale(bounds);
     std::string badge;
     switch (status.state) {
         case ClipState::Starting: badge = "STARTING REC"; break;
-        case ClipState::Recording:
-            badge = "RECORDING " + clipTime(static_cast<int>(
-                std::chrono::duration_cast<std::chrono::seconds>(
-                    std::max(Clock::duration::zero(), now - status.startedAt)).count()));
+        case ClipState::Recording: {
+            const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+                std::max(Clock::duration::zero(), now - status.startedAt)).count();
+            const std::string time = clipTime(static_cast<int>(elapsed));
+            badge = recording.badge ? "REC " + time + recording.badge : "RECORDING " + time;
             break;
+        }
         case ClipState::Saving: badge = "SAVING CLIP"; break;
         case ClipState::Saved: badge = "CLIP SAVED " + clipTime(status.seconds); break;
         case ClipState::Interrupted: badge = "STREAM LOST. CLIP SAVED"; break;
@@ -1151,6 +1190,7 @@ void renderRecordingHud(SDL_Renderer *renderer, const SDL_Rect &bounds,
         case ClipState::Failed: badge = "CLIP COULD NOT SAVE"; break;
         case ClipState::Idle: return;
     }
+    if (recording.badge && status.state != ClipState::Recording) badge = recording.badge;
     if (!active && status.state != ClipState::Saving && now - status.changedAt > 8s) return;
 
     if (active) {
@@ -1173,8 +1213,8 @@ void renderStream(SDL_Renderer *renderer, TextureState &texture,
                   CameraStream &stream, const std::string &cameraName,
                   const SDL_Rect &bounds, const ZoomView &view, bool locked,
                   int fps, SDL_Rect &lockButton, SDL_Rect &recordButton,
-                  const ClipRecorder::Status &recording, Clock::time_point now,
-                  double pixelScale) {
+                  const CameraRecordingStatus &recording, Clock::time_point now,
+                  double pixelScale, const char *quality) {
     SDL_SetRenderDrawColor(renderer, 12, 14, 17, 255);
     SDL_RenderFillRect(renderer, &bounds);
 
@@ -1184,10 +1224,10 @@ void renderStream(SDL_Renderer *renderer, TextureState &texture,
         SDL_RenderCopy(renderer, texture.texture, &source, &destination);
     }
 
-    recordButton = recordingButton(bounds, recording.state, pixelScale);
+    recordButton = recordingButton(bounds, recording.clip.state, pixelScale);
     const int rightEdge = recordButton.x - 6;
     const SDL_Rect pill = renderStatusOverlay(
-        renderer, stream, cameraName, bounds, fps, rightEdge);
+        renderer, stream, cameraName, bounds, fps, rightEdge, quality);
     lockButton = SDL_Rect{};
     if (view.zoom > 1.0001) {
         lockButton = renderZoomHud(renderer, texture, bounds, pill, view, locked, rightEdge);
@@ -1195,9 +1235,111 @@ void renderStream(SDL_Renderer *renderer, TextureState &texture,
     renderRecordingHud(renderer, bounds, recording, now);
 }
 
+enum class CaptureAttempt { Pending, Requested, Missed };
+
+struct PairedRecording {
+    std::time_t fileTime = 0;
+    Clock::time_point deadline{};
+    Clock::time_point changedAt{};
+    CaptureAttempt main = CaptureAttempt::Missed;
+    CaptureAttempt secondary = CaptureAttempt::Missed;
+
+    static ClipRecorder::Status status(const CameraStream &stream, CaptureAttempt attempt) {
+        return attempt == CaptureAttempt::Requested ? stream.recordingStatus()
+                                                     : ClipRecorder::Status{};
+    }
+
+    void tick(CameraStream &mainStream, CameraStream &secondaryStream, Clock::time_point now) {
+        auto start = [&](CameraStream &stream, CaptureAttempt &attempt) {
+            if (attempt != CaptureAttempt::Pending) return;
+            if (stream.canRecord()) {
+                stream.toggleRecording(fileTime);
+                // A reconnect can invalidate the first readiness check.
+                if (stream.recordingStatus().state != ClipState::Unavailable) {
+                    attempt = CaptureAttempt::Requested;
+                    return;
+                }
+            }
+            if (now >= deadline) {
+                attempt = CaptureAttempt::Missed;
+                changedAt = now;
+            }
+        };
+        start(mainStream, main);
+        start(secondaryStream, secondary);
+    }
+
+    CameraRecordingStatus view(const CameraStream &mainStream,
+                               const CameraStream &secondaryStream) const {
+        if (deadline == Clock::time_point{}) return {};
+        const auto high = status(mainStream, main);
+        const auto low = status(secondaryStream, secondary);
+        const auto changed = std::max({changedAt, high.changedAt, low.changedAt});
+        const bool highRecording = high.state == ClipState::Recording;
+        const bool lowRecording = low.state == ClipState::Recording;
+        if (highRecording || lowRecording) {
+            const auto started = highRecording && lowRecording
+                ? std::min(high.startedAt, low.startedAt)
+                : highRecording ? high.startedAt : low.startedAt;
+            const char *badge = highRecording && lowRecording ? " BOTH"
+                : highRecording ? (secondary == CaptureAttempt::Pending || clipActive(low.state)
+                                      ? " MAIN. SEC WAIT" : " MAIN ONLY")
+                : (main == CaptureAttempt::Pending || clipActive(high.state)
+                     ? " SEC. MAIN WAIT" : " SEC ONLY");
+            return {{ClipState::Recording, changed, started}, badge};
+        }
+        if (main == CaptureAttempt::Pending || secondary == CaptureAttempt::Pending ||
+            clipActive(high.state) || clipActive(low.state)) {
+            return {{ClipState::Starting, changed}, "STARTING RECORDING"};
+        }
+        if (high.state == ClipState::Saving || low.state == ClipState::Saving) {
+            return {{ClipState::Saving, changed}, "SAVING RECORDINGS"};
+        }
+
+        const auto saved = [](ClipState state) {
+            return state == ClipState::Saved || state == ClipState::Interrupted;
+        };
+        const bool highSaved = saved(high.state);
+        const bool lowSaved = saved(low.state);
+        if (highSaved && lowSaved) {
+            const char *badge = high.state == ClipState::Interrupted || low.state == ClipState::Interrupted
+                ? "2 CLIPS SAVED. STREAM LOST" : "2 CLIPS SAVED";
+            return {{ClipState::Saved, changed}, badge};
+        }
+        if (highSaved || lowSaved) {
+            return {{ClipState::Saved, changed}, highSaved ? "ONLY MAIN SAVED" : "ONLY SECONDARY SAVED"};
+        }
+        if (high.state == ClipState::Failed || low.state == ClipState::Failed) {
+            return {{ClipState::Failed, changed}, "CLIPS COULD NOT SAVE"};
+        }
+        return {{ClipState::Empty, changed}};
+    }
+
+    void toggle(CameraStream &mainStream, CameraStream &secondaryStream, Clock::time_point now) {
+        const ClipState state = view(mainStream, secondaryStream).clip.state;
+        if (clipActive(state)) {
+            auto stop = [&](CameraStream &stream, CaptureAttempt &attempt) {
+                if (clipActive(status(stream, attempt).state)) stream.toggleRecording();
+                if (attempt == CaptureAttempt::Pending) attempt = CaptureAttempt::Missed;
+            };
+            stop(mainStream, main);
+            stop(secondaryStream, secondary);
+            changedAt = now;
+        } else if (state != ClipState::Saving) {
+            fileTime = std::time(nullptr);
+            changedAt = now;
+            deadline = now + kRecordingConnectGrace + std::chrono::seconds(mainStream.delaySeconds());
+            main = secondary = CaptureAttempt::Pending;
+        }
+    }
+};
+
 struct ActiveCamera {
     std::string name;
     std::unique_ptr<CameraStream> stream;
+    std::unique_ptr<CameraStream> mainStream;
+    PairedRecording pair;
+    bool showingMain = false;
     std::unique_ptr<TextureState> texture;
     ZoomState zoom;  // runtime only; recreated with the camera on settings save
     uint64_t fpsFrameCount = 0;
@@ -1205,10 +1347,42 @@ struct ActiveCamera {
     int fps = 0;
     SDL_Rect lockButton{};  // where the lock was last drawn; empty when not zoomed
     SDL_Rect recordButton{};
+
+    CameraStream &displayStream() const { return showingMain ? *mainStream : *stream; }
+
+    CameraRecordingStatus recordingStatus() const {
+        return mainStream ? pair.view(*mainStream, *stream)
+                          : CameraRecordingStatus{stream->recordingStatus()};
+    }
+
+    void toggleRecording(Clock::time_point now) {
+        if (mainStream) pair.toggle(*mainStream, *stream, now);
+        else stream->toggleRecording();
+    }
+
+    void updateStreams(Clock::time_point now) {
+        zoom.tick(now);
+        if (!mainStream) return;
+        pair.tick(*mainStream, *stream, now);
+        const auto mainRecording = PairedRecording::status(*mainStream, pair.main).state;
+        mainStream->setDemand(zoom.zoomed(now) || pair.main == CaptureAttempt::Pending ||
+                              clipActive(mainRecording) || mainRecording == ClipState::Saving);
+        const bool useMain = zoom.zoomed(now) && mainStream->canRecord();
+        if (showingMain != useMain) {
+            showingMain = useMain;
+            texture->serial = 0;
+            fps = 0;
+            fpsFrameCount = displayStream().frameCount();
+            fpsSampledAt = now;
+        }
+    }
 };
 
 void stopCameras(std::vector<ActiveCamera> &cameras) {
-    for (auto &camera : cameras) camera.stream->stop();
+    for (auto &camera : cameras) {
+        camera.stream->requestStop();
+        if (camera.mainStream) camera.mainStream->requestStop();
+    }
     cameras.clear();
 }
 
@@ -1216,11 +1390,18 @@ void startCameras(const CameraMonitorSettings &settings,
                   std::vector<ActiveCamera> &cameras) {
     stopCameras(cameras);
     for (int index = 0; index < settings.cameraCount; ++index) {
+        const auto &configured = settings.cameras[index];
         ActiveCamera camera;
-        camera.name = settings.cameras[index].name;
+        camera.name = configured.name;
+        const bool dual = configured.secondaryUrl[0] &&
+                          std::strcmp(configured.mainUrl, configured.secondaryUrl) != 0;
         camera.stream = std::make_unique<CameraStream>(
-            camera.name, settings.cameras[index].url,
-            settings.cameras[index].delaySeconds);
+            camera.name, dual ? configured.secondaryUrl : configured.mainUrl,
+            configured.delaySeconds, dual ? " - Secondary" : "");
+        if (dual) {
+            camera.mainStream = std::make_unique<CameraStream>(
+                camera.name, configured.mainUrl, configured.delaySeconds, " - Main");
+        }
         camera.texture = std::make_unique<TextureState>();
         camera.stream->start();
         cameras.push_back(std::move(camera));
@@ -1346,31 +1527,37 @@ int acquireSingleInstanceLock(const std::string &directory) {
 }
 
 int headlessTest(const CameraMonitorSettings &settings, int seconds) {
-    std::vector<std::unique_ptr<CameraStream>> streams;
+    std::vector<std::pair<std::string, std::unique_ptr<CameraStream>>> streams;
     for (int index = 0; index < settings.cameraCount; ++index) {
-        auto stream = std::make_unique<CameraStream>(
-            settings.cameras[index].name, settings.cameras[index].url,
-            settings.cameras[index].delaySeconds);
-        stream->start();
-        streams.push_back(std::move(stream));
+        const auto &camera = settings.cameras[index];
+        const std::string label = "camera" + std::to_string(index + 1);
+        auto add = [&](const std::string &prefix, const char *url) {
+            auto stream = std::make_unique<CameraStream>(camera.name, url, camera.delaySeconds);
+            stream->start();
+            streams.emplace_back(prefix, std::move(stream));
+        };
+        add(label, camera.mainUrl);
+        if (camera.secondaryUrl[0] && std::strcmp(camera.mainUrl, camera.secondaryUrl) != 0) {
+            add(label + "_secondary", camera.secondaryUrl);
+        }
     }
 
     const auto end = Clock::now() + std::chrono::seconds(seconds);
     while (gRunning.load() && Clock::now() < end) std::this_thread::sleep_for(100ms);
 
     bool success = !streams.empty();
+    for (const auto &entry : streams) entry.second->requestStop();
     for (size_t index = 0; index < streams.size(); ++index) {
-        streams[index]->stop();
-        success = success && streams[index]->frameCount() > 0;
+        const auto &[label, stream] = streams[index];
+        stream->stop();
+        const bool hasFrames = stream->frameCount() > 0;
+        success = success && hasFrames;
         if (index > 0) std::cout << ' ';
-        std::cout << "camera" << (index + 1)
-                  << "_frames=" << streams[index]->frameCount()
-                  << " camera" << (index + 1)
-                  << "_reconnects=" << streams[index]->reconnectCount();
-        if (streams[index]->frameCount() == 0) {
-            std::cout << " camera" << (index + 1)
-                      << "_error=" << failureName(streams[index]->lastFailure())
-                      << ':' << streams[index]->lastFailureCode();
+        std::cout << label << "_frames=" << stream->frameCount()
+                  << ' ' << label << "_reconnects=" << stream->reconnectCount();
+        if (!hasFrames) {
+            std::cout << ' ' << label << "_error=" << failureName(stream->lastFailure())
+                      << ':' << stream->lastFailureCode();
         }
     }
     std::cout << '\n';
@@ -1384,9 +1571,13 @@ int selfTest() {
     for (int index = 0; index < source.cameraCount; ++index) {
         copySetting(source.cameras[index].name, CAMERA_MONITOR_NAME_CAPACITY,
                     "Test Camera " + std::to_string(index + 1));
-        copySetting(source.cameras[index].url, CAMERA_MONITOR_URL_CAPACITY,
+        copySetting(source.cameras[index].mainUrl, CAMERA_MONITOR_URL_CAPACITY,
                     "rtsp://192.0.2." + std::to_string(index + 10) +
                         ":554/stream");
+        if (index % 2 == 0) {
+            copySetting(source.cameras[index].secondaryUrl, CAMERA_MONITOR_URL_CAPACITY,
+                        "rtsp://192.0.2." + std::to_string(index + 10) + ":554/secondary");
+        }
         constexpr int testDelays[] = {0, 2, 5, 30};
         source.cameras[index].delaySeconds = testDelays[index];
     }
@@ -1403,8 +1594,11 @@ int selfTest() {
                   std::strcmp(loaded.cameras[index].name,
                               source.cameras[index].name) == 0;
         success = success &&
-                  std::strcmp(loaded.cameras[index].url,
-                              source.cameras[index].url) == 0;
+                  std::strcmp(loaded.cameras[index].mainUrl,
+                              source.cameras[index].mainUrl) == 0;
+        success = success &&
+                  std::strcmp(loaded.cameras[index].secondaryUrl,
+                              source.cameras[index].secondaryUrl) == 0;
         success = success && loaded.cameras[index].delaySeconds ==
                                  source.cameras[index].delaySeconds;
     }
@@ -1412,6 +1606,15 @@ int selfTest() {
     struct stat fileStatus {};
     success = success && stat(path.c_str(), &fileStatus) == 0;
     success = success && (fileStatus.st_mode & 0777) == 0600;
+    {
+        std::ofstream older(path, std::ios::trunc);
+        older << "CAMERA_MONITOR_SETTINGS_V2\ncount=1\nlayout=0\nurl0="
+              << encodeSetting(source.cameras[0].mainUrl) << "\ndelay0=2\n";
+    }
+    success = success && loadSavedSettings(path, loaded) && loaded.cameraCount == 1 &&
+              std::strcmp(loaded.cameras[0].mainUrl, source.cameras[0].mainUrl) == 0 &&
+              loaded.cameras[0].secondaryUrl[0] == '\0' &&
+              loaded.cameras[0].delaySeconds == 2;
     std::remove(path.c_str());
 
     std::string credentialTestUrl = "rtsp://";
@@ -1745,7 +1948,7 @@ int main(int argc, char **argv) {
 
         const unsigned int recordingRequests = consumeMacRecordingRequests();
         for (size_t index = 0; index < cameras.size(); ++index) {
-            if (recordingRequests & (1u << index)) cameras[index].stream->toggleRecording();
+            if (recordingRequests & (1u << index)) cameras[index].toggleRecording(now);
         }
         if (openSettings) {
             editSettings();
@@ -1754,10 +1957,11 @@ int main(int argc, char **argv) {
             geometry = layoutGeometry(settings);
         }
         for (auto &camera : cameras) {
-            updateTexture(renderer, *camera.texture, *camera.stream);
-            camera.zoom.tick(now);
+            camera.updateStreams(now);
+            auto &display = camera.displayStream();
+            updateTexture(renderer, *camera.texture, display);
             if (now - camera.fpsSampledAt >= 3s) {  // RTSP delivery is bursty; 1s swings wildly
-                const uint64_t frames = camera.stream->frameCount();
+                const uint64_t frames = display.frameCount();
                 const double seconds =
                     std::chrono::duration<double>(now - camera.fpsSampledAt).count();
                 camera.fps = seconds < 10.0
@@ -1780,20 +1984,18 @@ int main(int argc, char **argv) {
         for (size_t index = 0; index < cameras.size(); ++index) {
             const SDL_Rect bounds = cameraBounds(
                 static_cast<int>(index), geometry, width, height);
-            const auto recording = cameras[index].stream->recordingStatus();
-            if (clipActive(recording.state)) ++activeRecordings;
-            renderStream(renderer, *cameras[index].texture,
-                         *cameras[index].stream, cameras[index].name, bounds,
-                         cameras[index].zoom.current(now),
-                         cameras[index].zoom.locked, cameras[index].fps,
-                         cameras[index].lockButton, cameras[index].recordButton,
-                         recording, now, pixelScale);
-            const SDL_Rect button = cameras[index].recordButton;
-            const auto state = clipActive(recording.state) ? CAMERA_MONITOR_RECORD_BUTTON_ACTIVE :
-                recording.state == ClipState::Saving ? CAMERA_MONITOR_RECORD_BUTTON_SAVING :
-                                                       CAMERA_MONITOR_RECORD_BUTTON_READY;
-            buttons[index] = {button.x, button.y, button.w, button.h, state,
-                              cameras[index].name.c_str()};
+            auto &camera = cameras[index];
+            const auto recording = camera.recordingStatus();
+            if (clipActive(recording.clip.state)) ++activeRecordings;
+            const char *quality = !camera.mainStream ? "" : camera.showingMain ? " MAIN" : " SEC";
+            renderStream(renderer, *camera.texture, camera.displayStream(), camera.name, bounds,
+                         camera.zoom.current(now), camera.zoom.locked, camera.fps,
+                         camera.lockButton, camera.recordButton, recording, now, pixelScale, quality);
+            const SDL_Rect button = camera.recordButton;
+            const auto state = clipActive(recording.clip.state) ? CAMERA_MONITOR_RECORD_BUTTON_ACTIVE :
+                recording.clip.state == ClipState::Saving ? CAMERA_MONITOR_RECORD_BUTTON_SAVING :
+                                                            CAMERA_MONITOR_RECORD_BUTTON_READY;
+            buttons[index] = {button.x, button.y, button.w, button.h, state, camera.name.c_str()};
         }
         updateMacRecordingButtons(window, width, height, buttons, static_cast<int>(cameras.size()));
         if (activeRecordings != recordingInTitle) {

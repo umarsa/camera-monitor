@@ -3,6 +3,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <ctime>
 #include <mutex>
 #include <string>
 
@@ -24,11 +25,12 @@ public:
         Clock::time_point changedAt{};
         Clock::time_point startedAt{};
         int seconds = 0;
+        std::time_t fileTime = 0;
     };
 
-    explicit ClipRecorder(const std::string &cameraName);
+    explicit ClipRecorder(const std::string &cameraName, const char *variant = "");
     Status status() const;
-    void toggle(bool canStart);
+    void toggle(bool canStart, std::time_t fileTime = std::time(nullptr));
 
     // Called only by the camera worker.
     void beginConnection();
@@ -37,7 +39,7 @@ public:
     void endConnection(bool connectionLost);
 
 private:
-    bool open(AVFormatContext &input, AVStream &stream);
+    bool open(AVFormatContext &input, AVStream &stream, std::time_t fileTime);
     void finish(bool connectionLost);
     bool write(Clock::time_point receivedAt, const AVStream &stream, const AVPacket &packet);
     bool checkpoint();

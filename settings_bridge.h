@@ -13,7 +13,8 @@ enum CameraMonitorLayout {
 
 struct CameraMonitorCameraSetting {
     char name[CAMERA_MONITOR_NAME_CAPACITY];
-    char url[CAMERA_MONITOR_URL_CAPACITY];
+    char mainUrl[CAMERA_MONITOR_URL_CAPACITY];
+    char secondaryUrl[CAMERA_MONITOR_URL_CAPACITY];
     int delaySeconds;
 };
 

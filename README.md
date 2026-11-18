@@ -23,7 +23,7 @@ ID or notarized, so follow the [first-launch instructions](#installing-the-unsig
 
 ## Features
 
-- One to four named RTSP or RTSPS cameras.
+- One to four named RTSP or RTSPS cameras, each with a Main URL and optional Secondary URL.
 - Per-camera Live, 2, 5, 10, 15, or 30-second viewing delays.
 - Vertical, horizontal, and compact grid layouts.
 - Clickable layout previews in a native macOS Settings window.
@@ -47,8 +47,14 @@ ID or notarized, so follow the [first-launch instructions](#installing-the-unsig
 
 Open **Camera Monitor > Settings…** or press `Command-,`.
 
-Choose one to four cameras, enter a display name and complete RTSP URL for each,
-select an optional delay, then choose Vertical, Grid, or Horizontal. Saving
+Choose one to four cameras and enter each display name and **Main URL**. Add a
+lower-bandwidth **Secondary URL** if your camera offers one. The monitor
+previews Secondary and connects to Main on demand when you zoom or record.
+While Main connects or buffers, the preview continues showing Secondary.
+Returning to fit switches back to Secondary. An existing single URL continues
+to serve both preview and recording.
+
+Select an optional delay and choose Vertical, Grid, or Horizontal. Saving
 applies the new configuration immediately and adjusts the main window to the
 selected layout.
 
@@ -176,9 +182,11 @@ timer. Click **Stop & Save** on that tile to finish the clip. Use **Camera
 Monitor > Open Recordings Folder** to view clips in
 `~/Movies/Camera Monitor` in Finder.
 
-Clips contain full-frame video from the viewed timeline, including any viewing
-delay. Recording starts at the next keyframe and preserves the original video
-quality. H.264 and HEVC clips use MP4. Other supported codecs use Matroska.
+When both URLs are configured, Record starts both streams and saves files marked
+`Main` and `Secondary` with the same timestamp. This also applies while zoom
+is locked. Each stream starts at its next keyframe once it is ready, so Main may
+start later if it has to connect or buffer. The tile reports when only one clip
+could be saved. Clips contain full-frame video and include any viewing delay. H.264 and HEVC clips use MP4. Other supported codecs use Matroska.
 If a stream drops, Camera Monitor finishes the clip it has captured. Quitting
 the app also finishes active clips. During recording, Camera Monitor saves
 recoverable checkpoints about once a second. After an unexpected exit, reopen
