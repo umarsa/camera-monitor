@@ -89,8 +89,8 @@ kept outside the repository.
 
 Camera Monitor has no telemetry, analytics, cloud account, or update service.
 It opens direct RTSP connections only to the camera addresses configured in
-Settings. Video is decoded in memory. Camera Monitor writes a clip to disk when you use
-the Record button.
+Settings. The app decodes preview video in memory. Click **Record** to save a
+clip to disk.
 
 The settings file can contain complete RTSP URLs, including credentials. File
 permissions restrict it to the current macOS user, but its Base64 fields are not
@@ -186,7 +186,9 @@ When both URLs are configured, Record starts both streams and saves files marked
 `Main` and `Secondary` with the same timestamp. This also applies while zoom
 is locked. Each stream starts at its next keyframe once it is ready, so Main may
 start later if it has to connect or buffer. The tile reports when only one clip
-could be saved. Clips contain full-frame video and include any viewing delay. H.264 and HEVC clips use MP4. Other supported codecs use Matroska.
+could be saved. Clips contain full-frame video and include any viewing delay.
+H.264 and HEVC clips use MP4. Other supported codecs use Matroska.
+
 If a stream drops, Camera Monitor finishes the clip it has captured. Quitting
 the app also finishes active clips. During recording, Camera Monitor saves
 recoverable checkpoints about once a second. After an unexpected exit, reopen
@@ -195,7 +197,8 @@ the filename. A recovered clip may be missing the last second or so.
 
 ## Recovery behaviour
 
-Each camera has its own worker and owns no more than one RTSP socket.
+Each open stream has its own worker and RTSP connection. A dual-stream camera
+can have two connections open while zooming or recording.
 
 - No frame for three seconds: the overlay changes to yellow `STALLED` and shows
   that camera's host address.
@@ -206,8 +209,8 @@ Each camera has its own worker and owns no more than one RTSP socket.
 - A recovered feed immediately replaces the retained last frame and returns to
   green `LIVE`.
 
-Changing one camera never restarts the others unless the user saves an updated
-configuration.
+When a stream reconnects, the other streams keep running. Saving Settings
+restarts the configured streams.
 
 ## Source map
 
