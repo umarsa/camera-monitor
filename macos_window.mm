@@ -14,6 +14,8 @@
 namespace {
 
 std::atomic<bool> gSettingsRequested{false};
+std::atomic<unsigned int> gRecordingRequests{0};
+constexpr NSInteger kRecordingButtonTag = 4000;
 
 NSWindow *nativeWindow(SDL_Window *window) {
     if (!window) return nil;
@@ -110,6 +112,88 @@ NSAttributedString *developerCredit(NSFont *font) {
     [alert runModal];
 }
 @end
+
+@interface CameraRecordingButton : NSButton
+- (void)requestRecording:(id)sender;
+@end
+
+@implementation CameraRecordingButton
+- (BOOL)acceptsFirstMouse:(NSEvent *)event {
+    (void)event;
+    return YES;
+}
+
+- (void)requestRecording:(id)sender {
+    (void)sender;
+    gRecordingRequests.fetch_or(1u << (self.tag - kRecordingButtonTag));
+}
+@end
+
+extern "C" void updateMacRecordingButtons(
+    SDL_Window *window, int width, int height,
+    const CameraMonitorRecordingButton *buttons, int count) {
+    @autoreleasepool {
+        if (width <= 0 || height <= 0) return;
+        NSView *view = nativeWindow(window).contentView;
+        if (!view) return;
+
+        const NSRect bounds = view.bounds;
+        const CGFloat scaleX = NSWidth(bounds) / width;
+        const CGFloat scaleY = NSHeight(bounds) / height;
+        for (int index = 0; index < CAMERA_MONITOR_MAX_CAMERAS; ++index) {
+            const NSInteger tag = kRecordingButtonTag + index;
+            CameraRecordingButton *button = (CameraRecordingButton *)[view viewWithTag:tag];
+            if (index >= count) {
+                [button removeFromSuperview];
+                continue;
+            }
+            const auto &item = buttons[index];
+            const CGFloat y = view.isFlipped ? NSMinY(bounds) + item.y * scaleY :
+                NSMaxY(bounds) - (item.y + item.height) * scaleY;
+            const auto frame = NSMakeRect(NSMinX(bounds) + item.x * scaleX, y,
+                                          item.width * scaleX, item.height * scaleY);
+            if (!button) {
+                button = [[[CameraRecordingButton alloc] initWithFrame:frame] autorelease];
+                button.tag = tag;
+                button.target = button;
+                button.action = @selector(requestRecording:);
+                button.bezelStyle = NSBezelStyleRounded;
+                button.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+                [view addSubview:button positioned:NSWindowAbove relativeTo:nil];
+            } else if (!NSEqualRects(button.frame, frame)) {
+                button.frame = frame;
+            }
+
+            NSString *title = @"Record";
+            NSString *label = @"Record";
+            switch (item.state) {
+                case CAMERA_MONITOR_RECORD_BUTTON_READY:
+                    title = @"● Record";
+                    break;
+                case CAMERA_MONITOR_RECORD_BUTTON_ACTIVE:
+                    title = @"■ Stop & Save";
+                    label = @"Stop and Save";
+                    break;
+                case CAMERA_MONITOR_RECORD_BUTTON_SAVING:
+                    title = @"Saving…";
+                    label = title;
+                    break;
+            }
+            if (![button.title isEqualToString:title]) button.title = title;
+            button.enabled = item.state != CAMERA_MONITOR_RECORD_BUTTON_SAVING;
+            NSString *camera = [NSString stringWithUTF8String:item.cameraName];
+            NSString *accessibilityLabel = camera ? [NSString stringWithFormat:@"%@ %@", label, camera]
+                                                  : label;
+            if (![button.accessibilityLabel isEqualToString:accessibilityLabel]) {
+                button.accessibilityLabel = accessibilityLabel;
+            }
+        }
+    }
+}
+
+extern "C" unsigned int consumeMacRecordingRequests(void) {
+    return gRecordingRequests.exchange(0);
+}
 
 @interface CameraLayoutButton : NSButton
 @end

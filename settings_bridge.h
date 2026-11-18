@@ -23,12 +23,30 @@ struct CameraMonitorSettings {
     CameraMonitorCameraSetting cameras[CAMERA_MONITOR_MAX_CAMERAS];
 };
 
+enum CameraMonitorRecordingButtonState {
+    CAMERA_MONITOR_RECORD_BUTTON_READY,
+    CAMERA_MONITOR_RECORD_BUTTON_ACTIVE,
+    CAMERA_MONITOR_RECORD_BUTTON_SAVING,
+};
+
+struct CameraMonitorRecordingButton {
+    int x;
+    int y;
+    int width;
+    int height;
+    CameraMonitorRecordingButtonState state;
+    const char *cameraName;
+};
+
 struct SDL_Window;
 
 extern "C" {
 void configureMacWindowAspect(SDL_Window *window, double width, double height);
 void configureMacApplicationMenu(void);
 void installMacPinchMonitor(void);
+void updateMacRecordingButtons(SDL_Window *window, int width, int height,
+                               const CameraMonitorRecordingButton *buttons, int count);
+unsigned int consumeMacRecordingRequests(void);
 int consumeMacSettingsRequest(void);
 int showMacSettingsDialog(SDL_Window *parent, CameraMonitorSettings *settings);
 }

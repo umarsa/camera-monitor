@@ -1123,35 +1123,18 @@ std::string clipTime(int seconds) {
     return time;
 }
 
-SDL_Rect recordingButton(const SDL_Rect &bounds, ClipState state) {
-    const int scale = overlayScale(bounds);
-    const int buttonWidth = textWidth(clipActive(state) ? "STOP & SAVE" : "RECORD", scale)
-                            + 30 * scale;
-    const int buttonHeight = 26 * scale;
-    return {bounds.x + bounds.w - buttonWidth - 10,
-            bounds.y + bounds.h - buttonHeight - 10, buttonWidth, buttonHeight};
+SDL_Rect recordingButton(const SDL_Rect &bounds, ClipState state, double pixelScale) {
+    const int width = static_cast<int>(std::lround((clipActive(state) ? 120 : 88) * pixelScale));
+    const int height = static_cast<int>(std::lround(32 * pixelScale));
+    const int inset = static_cast<int>(std::lround(8 * pixelScale));
+    return {bounds.x + bounds.w - width - inset, bounds.y + bounds.h - height - inset,
+            width, height};
 }
 
 void renderRecordingHud(SDL_Renderer *renderer, const SDL_Rect &bounds,
-                        SDL_Rect button, const ClipRecorder::Status &status,
-                        bool canRecord, Clock::time_point now) {
+                        const ClipRecorder::Status &status, Clock::time_point now) {
     const bool active = clipActive(status.state);
-    const bool available = active || (canRecord && status.state != ClipState::Saving);
     const int scale = overlayScale(bounds);
-    SDL_SetRenderDrawColor(renderer, active ? 165 : 13, active ? 19 : 16,
-                           active ? 33 : 20, available ? 242 : 195);
-    SDL_RenderFillRect(renderer, &button);
-    SDL_SetRenderDrawColor(renderer, 234, 236, 239, available ? 220 : 90);
-    SDL_RenderDrawRect(renderer, &button);
-    SDL_SetRenderDrawColor(renderer, active ? 255 : available ? 255 : 155,
-                           active ? 255 : 74, active ? 255 : 83, 255);
-    const SDL_Rect indicator{button.x + 10 * scale,
-                             button.y + (button.h - 7 * scale) / 2, 7 * scale, 7 * scale};
-    if (active) SDL_RenderFillRect(renderer, &indicator);
-    else SDL_RenderDrawRect(renderer, &indicator);
-    drawText(renderer, active ? "STOP & SAVE" : "RECORD", button.x + 23 * scale,
-             indicator.y, scale);
-
     std::string badge;
     switch (status.state) {
         case ClipState::Starting: badge = "STARTING REC"; break;
@@ -1190,7 +1173,8 @@ void renderStream(SDL_Renderer *renderer, TextureState &texture,
                   CameraStream &stream, const std::string &cameraName,
                   const SDL_Rect &bounds, const ZoomView &view, bool locked,
                   int fps, SDL_Rect &lockButton, SDL_Rect &recordButton,
-                  const ClipRecorder::Status &recording, Clock::time_point now) {
+                  const ClipRecorder::Status &recording, Clock::time_point now,
+                  double pixelScale) {
     SDL_SetRenderDrawColor(renderer, 12, 14, 17, 255);
     SDL_RenderFillRect(renderer, &bounds);
 
@@ -1200,7 +1184,7 @@ void renderStream(SDL_Renderer *renderer, TextureState &texture,
         SDL_RenderCopy(renderer, texture.texture, &source, &destination);
     }
 
-    recordButton = recordingButton(bounds, recording.state);
+    recordButton = recordingButton(bounds, recording.state, pixelScale);
     const int rightEdge = recordButton.x - 6;
     const SDL_Rect pill = renderStatusOverlay(
         renderer, stream, cameraName, bounds, fps, rightEdge);
@@ -1208,7 +1192,7 @@ void renderStream(SDL_Renderer *renderer, TextureState &texture,
     if (view.zoom > 1.0001) {
         lockButton = renderZoomHud(renderer, texture, bounds, pill, view, locked, rightEdge);
     }
-    renderRecordingHud(renderer, bounds, recordButton, recording, stream.canRecord(), now);
+    renderRecordingHud(renderer, bounds, recording, now);
 }
 
 struct ActiveCamera {
@@ -1716,9 +1700,8 @@ int main(int argc, char **argv) {
                 const int index = cellAt(at);
                 if (index >= 0) {
                     ZoomState &zoom = cameras[index].zoom;
-                    if (SDL_PointInRect(&at, &cameras[index].recordButton)) {
-                        if (event.button.clicks == 1) cameras[index].stream->toggleRecording();
-                    } else if (SDL_PointInRect(&at, &cameras[index].lockButton)) {
+                    if (SDL_PointInRect(&at, &cameras[index].recordButton)) continue;
+                    if (SDL_PointInRect(&at, &cameras[index].lockButton)) {
                         zoom.touch(now);
                         zoom.locked = !zoom.locked;
                     } else if (zoom.locked) {
@@ -1760,6 +1743,10 @@ int main(int argc, char **argv) {
             }
         }
 
+        const unsigned int recordingRequests = consumeMacRecordingRequests();
+        for (size_t index = 0; index < cameras.size(); ++index) {
+            if (recordingRequests & (1u << index)) cameras[index].stream->toggleRecording();
+        }
         if (openSettings) {
             editSettings();
             dragging = false;
@@ -1785,6 +1772,10 @@ int main(int argc, char **argv) {
         SDL_SetRenderDrawColor(renderer, 5, 6, 8, 255);
         SDL_RenderClear(renderer);
         int activeRecordings = 0;
+        int windowWidth = 0;
+        SDL_GetWindowSize(window, &windowWidth, nullptr);
+        const double pixelScale = width / static_cast<double>(std::max(1, windowWidth));
+        CameraMonitorRecordingButton buttons[CAMERA_MONITOR_MAX_CAMERAS]{};
         now = Clock::now();
         for (size_t index = 0; index < cameras.size(); ++index) {
             const SDL_Rect bounds = cameraBounds(
@@ -1796,8 +1787,15 @@ int main(int argc, char **argv) {
                          cameras[index].zoom.current(now),
                          cameras[index].zoom.locked, cameras[index].fps,
                          cameras[index].lockButton, cameras[index].recordButton,
-                         recording, now);
+                         recording, now, pixelScale);
+            const SDL_Rect button = cameras[index].recordButton;
+            const auto state = clipActive(recording.state) ? CAMERA_MONITOR_RECORD_BUTTON_ACTIVE :
+                recording.state == ClipState::Saving ? CAMERA_MONITOR_RECORD_BUTTON_SAVING :
+                                                       CAMERA_MONITOR_RECORD_BUTTON_READY;
+            buttons[index] = {button.x, button.y, button.w, button.h, state,
+                              cameras[index].name.c_str()};
         }
+        updateMacRecordingButtons(window, width, height, buttons, static_cast<int>(cameras.size()));
         if (activeRecordings != recordingInTitle) {
             const std::string title = activeRecordings == 0 ? "Camera Monitor" :
                 "Camera Monitor | REC" +
