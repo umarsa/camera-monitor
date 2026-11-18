@@ -1,4 +1,5 @@
 #include "settings_bridge.h"
+#include "clip_recorder.h"
 
 #include <SDL.h>
 #include <SDL_syswm.h>
@@ -76,6 +77,7 @@ NSAttributedString *developerCredit(NSFont *font) {
 @interface CameraMonitorMenuTarget : NSObject
 - (void)requestSettings:(id)sender;
 - (void)showAbout:(id)sender;
+- (void)openRecordingsFolder:(id)sender;
 @end
 
 @implementation CameraMonitorMenuTarget
@@ -90,6 +92,22 @@ NSAttributedString *developerCredit(NSFont *font) {
         NSAboutPanelOptionCredits:
             developerCredit([NSFont systemFontOfSize:12]),
     }];
+}
+
+- (void)openRecordingsFolder:(id)sender {
+    (void)sender;
+    const std::string path = recordingsDirectory();
+    if (ensureRecordingsDirectory(path) &&
+        [[NSWorkspace sharedWorkspace] openURL:
+            [NSURL fileURLWithFileSystemRepresentation:path.c_str()
+                                           isDirectory:YES relativeToURL:nil]]) {
+        return;
+    }
+
+    NSAlert *alert = [[[NSAlert alloc] init] autorelease];
+    alert.messageText = @"Recordings folder could not be opened";
+    alert.informativeText = @"Check that you can access Movies/Camera Monitor in your home folder.";
+    [alert runModal];
 }
 @end
 
@@ -497,6 +515,12 @@ extern "C" void configureMacApplicationMenu(void) {
     settings.target = target;
     settings.enabled = YES;
     settings.keyEquivalentModifierMask = NSEventModifierFlagCommand;
+
+    NSMenuItem *recordings = [[[NSMenuItem alloc]
+        initWithTitle:@"Open Recordings Folder"
+               action:@selector(openRecordingsFolder:) keyEquivalent:@""] autorelease];
+    recordings.target = target;
+    [applicationMenu insertItem:recordings atIndex:[applicationMenu indexOfItem:settings] + 1];
 }
 
 // SDL does not turn trackpad pinches into SDL_MULTIGESTURE on macOS, so

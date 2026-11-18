@@ -40,7 +40,8 @@ ID or notarized, so follow the [first-launch instructions](#installing-the-unsig
   frame and snaps back after 30 seconds unless you click its lock button.
 - Remembered window position, size, and Always on Top state.
 - A single-instance lock, so opening the app twice cannot duplicate streams.
-- No recording, analytics, cloud service, or external network dependency.
+- On-demand recording per camera, with a red frame, elapsed timer and a local clip on stop.
+- No analytics, cloud service, or external network dependency.
 
 ## Configure cameras
 
@@ -82,7 +83,8 @@ kept outside the repository.
 
 Camera Monitor has no telemetry, analytics, cloud account, or update service.
 It opens direct RTSP connections only to the camera addresses configured in
-Settings. Video is decoded in memory and is not recorded.
+Settings. Video is decoded in memory. Camera Monitor writes a clip to disk when you use
+the Record button.
 
 The settings file can contain complete RTSP URLs, including credentials. File
 permissions restrict it to the current macOS user, but its Base64 fields are not
@@ -167,6 +169,22 @@ new Mac.
 - `T`: Toggle Always on Top
 - `Q` or `Escape`: Quit
 
+## Record a clip
+
+Click **Record** on a live camera. The tile gets a red frame and a recording
+timer. Click **Stop & Save** on that tile to finish the clip. Use **Camera
+Monitor > Open Recordings Folder** to view clips in
+`~/Movies/Camera Monitor` in Finder.
+
+Clips contain full-frame video from the viewed timeline, including any viewing
+delay. Recording starts at the next keyframe and preserves the original video
+quality. H.264 and HEVC clips use MP4. Other supported codecs use Matroska.
+If a stream drops, Camera Monitor finishes the clip it has captured. Quitting
+the app also finishes active clips. During recording, Camera Monitor saves
+recoverable checkpoints about once a second. After an unexpected exit, reopen
+the app to find the salvaged clips in the same folder with `Recovered` in
+the filename. A recovered clip may be missing the last second or so.
+
 ## Recovery behaviour
 
 Each camera has its own worker and owns no more than one RTSP socket.
@@ -188,6 +206,7 @@ configuration.
 | File | Purpose |
 |---|---|
 | `main.cpp` | RTSP workers, persistence, renderer, layout, and recovery |
+| `clip_recorder.cpp` | Per-camera recording and local clip storage |
 | `macos_window.mm` | Native Settings UI, application menu, and window constraint |
 | `settings_bridge.h` | Shared settings model between C++ and AppKit |
 | `Info.plist` | macOS bundle metadata |

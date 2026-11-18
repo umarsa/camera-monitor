@@ -2,6 +2,7 @@
 
 #include <SDL.h>
 #include "settings_bridge.h"
+#include "clip_recorder.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -327,7 +328,8 @@ public:
           url_(std::move(url)),
           host_(hostFromRtspUrl(url_)),
           delaySeconds_(std::clamp(delaySeconds, 0, kMaximumDelaySeconds)),
-          delayUs_(static_cast<int64_t>(delaySeconds_) * 1'000'000) {}
+          delayUs_(static_cast<int64_t>(delaySeconds_) * 1'000'000),
+          recorder_(name_) {}
 
     ~CameraStream() { stop(); }
 
@@ -345,6 +347,10 @@ public:
         if (worker_.joinable()) worker_.join();
         state_.store(StreamState::Stopped);
     }
+
+    ClipRecorder::Status recordingStatus() const { return recorder_.status(); }
+    bool canRecord() const { return state() == StreamState::Live && isFresh(); }
+    void toggleRecording() { recorder_.toggle(canRecord()); }
 
     StreamState state() const { return state_.load(); }
     const std::string &host() const { return host_; }
@@ -617,6 +623,8 @@ private:
     }
 
     void decodePacket(Connection &connection, AVPacket *packet) {
+        recorder_.process(Clock::now(), *connection.format,
+                          *connection.format->streams[connection.videoStream], *packet);
         if (avcodec_send_packet(connection.codec, packet) < 0) return;
         while (shouldRun()) {
             const int received =
@@ -692,9 +700,13 @@ private:
 
             {
                 Connection connection;
-                if (openConnection(connection)) decodeConnection(connection);
+                if (openConnection(connection)) {
+                    recorder_.beginConnection();
+                    decodeConnection(connection);
+                    state_.store(StreamState::Reconnecting);
+                    recorder_.endConnection(shouldRun());
+                }
             }
-
             desiredHardwarePixelFormat_ = AV_PIX_FMT_NONE;
             firstAttempt = false;
             if (!interruptibleWait(1s)) break;
@@ -707,6 +719,7 @@ private:
     std::string host_;
     int delaySeconds_ = 0;
     int64_t delayUs_ = 0;
+    ClipRecorder recorder_;
     mutable std::mutex frameMutex_;
     VideoFrame latest_;
     std::thread worker_;
@@ -922,6 +935,8 @@ std::array<uint8_t, 7> glyph(char character) {
         case '8': return {14, 17, 17, 14, 17, 17, 14};
         case '9': return {14, 17, 17, 15, 1, 1, 14};
         case '.': return {0, 0, 0, 0, 0, 4, 4};
+        case ':': return {0, 4, 4, 0, 4, 4, 0};
+        case '&': return {12, 18, 20, 8, 21, 18, 13};
         case '-': return {0, 0, 0, 31, 0, 0, 0};
         case '_': return {0, 0, 0, 0, 0, 0, 31};
         default: return {0, 0, 0, 0, 0, 0, 0};
@@ -953,7 +968,7 @@ void drawText(SDL_Renderer *renderer, const std::string &text, int x, int y,
 
 SDL_Rect renderStatusOverlay(SDL_Renderer *renderer, CameraStream &stream,
                              const std::string &cameraName,
-                             const SDL_Rect &bounds, int fps) {
+                             const SDL_Rect &bounds, int fps, int rightEdge) {
     const int scale = bounds.w < 500 ? 1 : 2;
     const StreamState currentState = stream.state();
     const bool fresh = stream.isFresh();
@@ -968,11 +983,22 @@ SDL_Rect renderStatusOverlay(SDL_Renderer *renderer, CameraStream &stream,
                        return static_cast<char>(std::toupper(character));
                    });
     if (displayName.size() > 20) displayName = displayName.substr(0, 19) + ".";
-    std::string title = displayName + "  " + displayedState;
-    if (!warning && fps > 0) title += "  " + std::to_string(fps) + " FPS";
+    const int dotSize = 5 * scale;
+    const int maxChars = std::max(0, (rightEdge - bounds.x - 35 - dotSize) / (6 * scale));
+    const std::string fpsLabel = !warning && fps > 0 ? std::to_string(fps) + " FPS" : "";
+    std::string stateLabel = displayedState;
     if (stream.delaySeconds() > 0) {
-        title += "  " + std::to_string(stream.delaySeconds()) + "S DELAY";
+        stateLabel += "  " + std::to_string(stream.delaySeconds()) + "S DELAY";
     }
+    if (displayName.size() + 4 + stateLabel.size() + fpsLabel.size() <=
+        static_cast<size_t>(maxChars) && !fpsLabel.empty()) {
+        stateLabel = displayedState + "  " + fpsLabel +
+                     stateLabel.substr(displayedState.size());
+    }
+    if (stateLabel.size() + 3 > static_cast<size_t>(maxChars)) stateLabel = displayedState;
+    const int nameSpace = maxChars - static_cast<int>(stateLabel.size()) - 2;
+    const std::string title = nameSpace > 0
+        ? displayName.substr(0, nameSpace) + "  " + stateLabel : stateLabel;
     const std::string detail = warning ? stream.host() : std::string{};
     const int labelWidth = std::max(textWidth(title, scale),
                                     textWidth(detail, scale));
@@ -981,7 +1007,7 @@ SDL_Rect renderStatusOverlay(SDL_Renderer *renderer, CameraStream &stream,
                                                  : lineHeight * 2 + 24;
     SDL_Rect background{bounds.x + 10,
                         bounds.y + bounds.h - backgroundHeight - 10,
-                        std::min(bounds.w - 20, labelWidth + 44),
+                        std::min(rightEdge - bounds.x - 10, labelWidth + 44),
                         backgroundHeight};
     SDL_SetRenderDrawColor(renderer, 5, 7, 10, 185);
     SDL_RenderFillRect(renderer, &background);
@@ -989,13 +1015,14 @@ SDL_Rect renderStatusOverlay(SDL_Renderer *renderer, CameraStream &stream,
     Uint8 red = 0, green = 0, blue = 0;
     statusColour(stream, red, green, blue);
     SDL_SetRenderDrawColor(renderer, red, green, blue, 255);
-    const int dotSize = 5 * scale;
     SDL_Rect dot{background.x + 10, background.y + 9, dotSize, dotSize};
     SDL_RenderFillRect(renderer, &dot);
     const int textX = background.x + 20 + dotSize;
-    drawText(renderer, title, textX, background.y + 8, scale);
+    const size_t visibleChars = std::max(0, (background.x + background.w - textX - 5) /
+                                                (6 * scale));
+    drawText(renderer, title.substr(0, visibleChars), textX, background.y + 8, scale);
     if (!detail.empty()) {
-        drawText(renderer, detail, textX,
+        drawText(renderer, detail.substr(0, visibleChars), textX,
                  background.y + 13 + lineHeight, scale);
     }
     return background;
@@ -1016,7 +1043,7 @@ std::string zoomLabel(double zoom, bool locked) {
 // locked, blue while the 30s auto-reset timer is running. Returns the button.
 SDL_Rect renderZoomHud(SDL_Renderer *renderer, const TextureState &texture,
                        const SDL_Rect &bounds, const SDL_Rect &statusPill,
-                       const ZoomView &view, bool locked) {
+                       const ZoomView &view, bool locked, int rightEdge) {
     const int scale = overlayScale(bounds);
     const Uint8 red = locked ? 245 : 110;
     const Uint8 green = locked ? 166 : 180;
@@ -1060,10 +1087,14 @@ SDL_Rect renderZoomHud(SDL_Renderer *renderer, const TextureState &texture,
     }
 
     const int lineHeight = 7 * scale;
-    const SDL_Rect button{statusPill.x + statusPill.w + 8,
+    SDL_Rect button{statusPill.x + statusPill.w + 8,
                           statusPill.y + statusPill.h - lineHeight - 18,
                           textWidth(zoomLabel(kMaximumZoom, true), scale) + 20,
                           lineHeight + 18};
+    if (button.x + button.w > rightEdge) {
+        button.x = statusPill.x;
+        button.y = statusPill.y - button.h - 6;
+    }
     if (locked) {
         SDL_SetRenderDrawColor(renderer, red, green, blue, 235);
         SDL_RenderFillRect(renderer, &button);
@@ -1080,10 +1111,85 @@ SDL_Rect renderZoomHud(SDL_Renderer *renderer, const TextureState &texture,
     return button;
 }
 
+using ClipState = ClipRecorder::State;
+
+bool clipActive(ClipState state) {
+    return state == ClipState::Starting || state == ClipState::Recording;
+}
+
+std::string clipTime(int seconds) {
+    char time[24];
+    std::snprintf(time, sizeof time, "%02d:%02d", seconds / 60, seconds % 60);
+    return time;
+}
+
+SDL_Rect recordingButton(const SDL_Rect &bounds, ClipState state) {
+    const int scale = overlayScale(bounds);
+    const int buttonWidth = textWidth(clipActive(state) ? "STOP & SAVE" : "RECORD", scale)
+                            + 30 * scale;
+    const int buttonHeight = 26 * scale;
+    return {bounds.x + bounds.w - buttonWidth - 10,
+            bounds.y + bounds.h - buttonHeight - 10, buttonWidth, buttonHeight};
+}
+
+void renderRecordingHud(SDL_Renderer *renderer, const SDL_Rect &bounds,
+                        SDL_Rect button, const ClipRecorder::Status &status,
+                        bool canRecord, Clock::time_point now) {
+    const bool active = clipActive(status.state);
+    const bool available = active || (canRecord && status.state != ClipState::Saving);
+    const int scale = overlayScale(bounds);
+    SDL_SetRenderDrawColor(renderer, active ? 165 : 13, active ? 19 : 16,
+                           active ? 33 : 20, available ? 242 : 195);
+    SDL_RenderFillRect(renderer, &button);
+    SDL_SetRenderDrawColor(renderer, 234, 236, 239, available ? 220 : 90);
+    SDL_RenderDrawRect(renderer, &button);
+    SDL_SetRenderDrawColor(renderer, active ? 255 : available ? 255 : 155,
+                           active ? 255 : 74, active ? 255 : 83, 255);
+    const SDL_Rect indicator{button.x + 10 * scale,
+                             button.y + (button.h - 7 * scale) / 2, 7 * scale, 7 * scale};
+    if (active) SDL_RenderFillRect(renderer, &indicator);
+    else SDL_RenderDrawRect(renderer, &indicator);
+    drawText(renderer, active ? "STOP & SAVE" : "RECORD", button.x + 23 * scale,
+             indicator.y, scale);
+
+    std::string badge;
+    switch (status.state) {
+        case ClipState::Starting: badge = "STARTING REC"; break;
+        case ClipState::Recording:
+            badge = "RECORDING " + clipTime(static_cast<int>(
+                std::chrono::duration_cast<std::chrono::seconds>(
+                    std::max(Clock::duration::zero(), now - status.startedAt)).count()));
+            break;
+        case ClipState::Saving: badge = "SAVING CLIP"; break;
+        case ClipState::Saved: badge = "CLIP SAVED " + clipTime(status.seconds); break;
+        case ClipState::Interrupted: badge = "STREAM LOST. CLIP SAVED"; break;
+        case ClipState::Empty: badge = "NO CLIP CAPTURED"; break;
+        case ClipState::Failed: badge = "CLIP COULD NOT SAVE"; break;
+        case ClipState::Idle: return;
+    }
+    if (!active && status.state != ClipState::Saving && now - status.changedAt > 8s) return;
+
+    if (active) {
+        SDL_SetRenderDrawColor(renderer, 255, 64, 76, 255);
+        for (int inset = 0; inset < 3 * scale; ++inset) {
+            const SDL_Rect border{bounds.x + inset, bounds.y + inset,
+                                  bounds.w - 2 * inset, bounds.h - 2 * inset};
+            SDL_RenderDrawRect(renderer, &border);
+        }
+    }
+    const SDL_Rect background{bounds.x + bounds.w - textWidth(badge, scale) - 26,
+                              bounds.y + 10, textWidth(badge, scale) + 16, 7 * scale + 16};
+    SDL_SetRenderDrawColor(renderer, active ? 165 : 13, active ? 19 : 16,
+                           active ? 33 : 20, 245);
+    SDL_RenderFillRect(renderer, &background);
+    drawText(renderer, badge, background.x + 8, background.y + 8, scale);
+}
+
 void renderStream(SDL_Renderer *renderer, TextureState &texture,
                   CameraStream &stream, const std::string &cameraName,
                   const SDL_Rect &bounds, const ZoomView &view, bool locked,
-                  int fps, SDL_Rect &lockButton) {
+                  int fps, SDL_Rect &lockButton, SDL_Rect &recordButton,
+                  const ClipRecorder::Status &recording, Clock::time_point now) {
     SDL_SetRenderDrawColor(renderer, 12, 14, 17, 255);
     SDL_RenderFillRect(renderer, &bounds);
 
@@ -1093,11 +1199,15 @@ void renderStream(SDL_Renderer *renderer, TextureState &texture,
         SDL_RenderCopy(renderer, texture.texture, &source, &destination);
     }
 
-    const SDL_Rect pill = renderStatusOverlay(renderer, stream, cameraName, bounds, fps);
+    recordButton = recordingButton(bounds, recording.state);
+    const int rightEdge = recordButton.x - 6;
+    const SDL_Rect pill = renderStatusOverlay(
+        renderer, stream, cameraName, bounds, fps, rightEdge);
     lockButton = SDL_Rect{};
     if (view.zoom > 1.0001) {
-        lockButton = renderZoomHud(renderer, texture, bounds, pill, view, locked);
+        lockButton = renderZoomHud(renderer, texture, bounds, pill, view, locked, rightEdge);
     }
+    renderRecordingHud(renderer, bounds, recordButton, recording, stream.canRecord(), now);
 }
 
 struct ActiveCamera {
@@ -1109,6 +1219,7 @@ struct ActiveCamera {
     Clock::time_point fpsSampledAt{};
     int fps = 0;
     SDL_Rect lockButton{};  // where the lock was last drawn; empty when not zoomed
+    SDL_Rect recordButton{};
 };
 
 void stopCameras(std::vector<ActiveCamera> &cameras) {
@@ -1474,6 +1585,7 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    recoverInterruptedClips();
     WindowState state = loadWindowState(preferences);
     SDL_Window *window = SDL_CreateWindow(
         "Camera Monitor", state.x, state.y, state.width, state.height,
@@ -1530,6 +1642,7 @@ int main(int argc, char **argv) {
     Clock::time_point now = Clock::now();
     bool dragging = false;
     int dragCell = -1;
+    int recordingInTitle = 0;
 
     // Mouse events arrive in window points; the renderer works in pixels.
     auto outputPoint = [&](int windowX, int windowY) {
@@ -1602,7 +1715,9 @@ int main(int argc, char **argv) {
                 const int index = cellAt(at);
                 if (index >= 0) {
                     ZoomState &zoom = cameras[index].zoom;
-                    if (SDL_PointInRect(&at, &cameras[index].lockButton)) {
+                    if (SDL_PointInRect(&at, &cameras[index].recordButton)) {
+                        if (event.button.clicks == 1) cameras[index].stream->toggleRecording();
+                    } else if (SDL_PointInRect(&at, &cameras[index].lockButton)) {
                         zoom.touch(now);
                         zoom.locked = !zoom.locked;
                     } else if (zoom.locked) {
@@ -1668,14 +1783,26 @@ int main(int argc, char **argv) {
 
         SDL_SetRenderDrawColor(renderer, 5, 6, 8, 255);
         SDL_RenderClear(renderer);
+        int activeRecordings = 0;
+        now = Clock::now();
         for (size_t index = 0; index < cameras.size(); ++index) {
             const SDL_Rect bounds = cameraBounds(
                 static_cast<int>(index), geometry, width, height);
+            const auto recording = cameras[index].stream->recordingStatus();
+            if (clipActive(recording.state)) ++activeRecordings;
             renderStream(renderer, *cameras[index].texture,
                          *cameras[index].stream, cameras[index].name, bounds,
                          cameras[index].zoom.current(now),
                          cameras[index].zoom.locked, cameras[index].fps,
-                         cameras[index].lockButton);
+                         cameras[index].lockButton, cameras[index].recordButton,
+                         recording, now);
+        }
+        if (activeRecordings != recordingInTitle) {
+            const std::string title = activeRecordings == 0 ? "Camera Monitor" :
+                "Camera Monitor | REC" +
+                    (activeRecordings == 1 ? std::string{} : " " + std::to_string(activeRecordings));
+            SDL_SetWindowTitle(window, title.c_str());
+            recordingInTitle = activeRecordings;
         }
         SDL_RenderPresent(renderer);
         SDL_Delay(10);

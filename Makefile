@@ -6,14 +6,14 @@ LDLIBS := $(shell $(PKG_CONFIG) --libs libavformat libavcodec libavutil libswsca
 
 APP := CameraMonitor.app
 EXECUTABLE := $(APP)/Contents/MacOS/camera-monitor
-SOURCES := main.cpp macos_window.mm
+SOURCES := main.cpp clip_recorder.cpp macos_window.mm
 ICON := AppIcon.icns
 
 .PHONY: all clean check distribution
 
 all: $(EXECUTABLE)
 
-$(EXECUTABLE): $(SOURCES) settings_bridge.h Info.plist $(ICON)
+$(EXECUTABLE): $(SOURCES) settings_bridge.h clip_recorder.h Info.plist $(ICON)
 	mkdir -p "$(APP)/Contents/MacOS"
 	mkdir -p "$(APP)/Contents/Resources"
 	cp Info.plist "$(APP)/Contents/Info.plist"
